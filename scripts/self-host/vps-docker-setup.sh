@@ -39,7 +39,7 @@ if ! getent hosts "$DOMAIN" >/dev/null 2>&1; then
 fi
 
 echo "DNS resolvido: $(getent hosts "$DOMAIN" | head -n 1). Confirme que esse é o IP da VPS."
-echo "Portas 80, 443 e $PORT precisam estar liberadas no firewall."
+echo "Portas 443 e $PORT precisam estar liberadas no firewall."
 
 mkdir -p "$INSTALL_DIR"
 cd "$INSTALL_DIR"
@@ -52,8 +52,17 @@ fi
 chmod 600 .env
 
 cat > Caddyfile <<EOF
+{
+	auto_https disable_redirects
+}
+
 $DOMAIN {
-  reverse_proxy relay:$PORT
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	reverse_proxy relay:$PORT
 }
 EOF
 
@@ -84,7 +93,6 @@ services:
     container_name: happier-caddy
     restart: unless-stopped
     ports:
-      - "80:80"
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
@@ -149,7 +157,7 @@ for _ in $(seq 1 30); do
   sleep 4
 done
 if ! curl -fsS "https://$DOMAIN/health" >/dev/null 2>&1; then
-  echo "HTTPS não respondeu. Confirme portas 80/443 e o certificado do Caddy: docker compose logs caddy" >&2
+  echo "HTTPS não respondeu. Confirme a porta 443 e o certificado do Caddy: docker compose logs caddy" >&2
   exit 1
 fi
 
