@@ -7,10 +7,6 @@ INSTALL_DIR="/opt/happier-vps"
 RELAY_IMAGE="happierdev/relay-server:latest"
 DEVBOX_IMAGE="happierdev/dev-box:latest"
 CADDY_IMAGE="caddy:2-alpine"
-CADDY_IP="172.28.0.2"
-RELAY_IP="172.28.0.3"
-DEVBOX_IP="172.28.0.4"
-SUBNET="172.28.0.0/24"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "Execute como root: sudo bash $0" >&2
@@ -73,7 +69,7 @@ services:
       PORT: "${PORT}"
       HAPPIER_PUBLIC_SERVER_URL: "https://${DOMAIN}"
       HAPPIER_WEBAPP_URL: "https://${DOMAIN}"
-      HAPPIER_SERVER_TRUST_PROXY: "${CADDY_IP}"
+      HAPPIER_SERVER_TRUST_PROXY: "uniquelocal"
       HAPPIER_SERVER_FLAVOR: light
       HAPPIER_DB_PROVIDER: sqlite
       HAPPIER_FILES_BACKEND: local
@@ -81,8 +77,7 @@ services:
     volumes:
       - relay-data:/data
     networks:
-      happier:
-        ipv4_address: ${RELAY_IP}
+      - happier
 
   caddy:
     image: ${CADDY_IMAGE}
@@ -96,8 +91,7 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     networks:
-      happier:
-        ipv4_address: ${CADDY_IP}
+      - happier
 
   devbox:
     image: ${DEVBOX_IMAGE}
@@ -116,15 +110,11 @@ services:
     depends_on:
       - relay
     networks:
-      happier:
-        ipv4_address: ${DEVBOX_IP}
+      - happier
 
 networks:
   happier:
     driver: bridge
-    ipam:
-      config:
-        - subnet: ${SUBNET}
 
 volumes:
   relay-data:
