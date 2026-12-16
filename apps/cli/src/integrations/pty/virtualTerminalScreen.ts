@@ -1,0 +1,325 @@
+import stringWidth from 'string-width';
+
+export type VirtualTerminalScreen = Readonly<{
+  write(data: string): void;
+  capture(): Readonly<{ text: string; cursor: Readonly<{ x: number; y: number }> }>;
+  resize(cols: number, rows: number): void;
+}>;
+
+type ParserState =
+  | { kind: 'normal' }
+  | { kind: 'escape' }
+  | { kind: 'escapeIntermediate' }
+  | { kind: 'csi'; buffer: string }
+  | { kind: 'osc'; buffer: string; sawEscape: boolean };
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function blankLine(cols: number): string[] {
+  return Array.from({ length: cols }, () => ' ');
+}
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === '') return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseCsiParams(buffer: string): { privateMarker: string; params: string[]; final: string } | null {
+  if (buffer.length === 0) return null;
+  const final = buffer[buffer.length - 1] ?? '';
+  const body = buffer.slice(0, -1);
+  const privateMarker = body.match(/^[?<>=!]+/)?.[0] ?? '';
+  const paramsBody = privateMarker ? body.slice(privateMarker.length) : body;
+  return {
+    privateMarker,
+    params: paramsBody.length > 0 ? paramsBody.split(';') : [],
+    final,
+  };
+}
+
+export function createVirtualTerminalScreen(params?: Readonly<{ cols?: number; rows?: number }>): VirtualTerminalScreen {
+  let cols = Math.max(2, Math.trunc(params?.cols ?? 120));
+  let rows = Math.max(2, Math.trunc(params?.rows ?? 40));
+  let lines = Array.from({ length: rows }, () => blankLine(cols));
+  let cursorRow = 0;
+  let cursorCol = 0;
+  let state: ParserState = { kind: 'normal' };
+  let savedCursor: { row: number; col: number } | null = null;
+  // Main screen kept while the alternate screen (1047/1049) is active; Claude's
+  // fullscreen renderer enters it at startup and leaves it on exit.
+  let mainScreen: { lines: string[][]; cursorRow: number; cursorCol: number } | null = null;
+
+  const saveCursor = (): void => {
+    savedCursor = { row: cursorRow, col: cursorCol };
+  };
+
+  const restoreCursor = (): void => {
+    cursorRow = clamp(savedCursor?.row ?? 0, 0, rows - 1);
+    cursorCol = clamp(savedCursor?.col ?? 0, 0, cols - 1);
+  };
+
+  const setAlternateScreen = (enabled: boolean): void => {
+    if (enabled && !mainScreen) {
+      mainScreen = { lines, cursorRow, cursorCol };
+      clearAll();
+    } else if (!enabled && mainScreen) {
+      lines = mainScreen.lines;
+      cursorRow = clamp(mainScreen.cursorRow, 0, rows - 1);
+      cursorCol = clamp(mainScreen.cursorCol, 0, cols - 1);
+      mainScreen = null;
+    }
+  };
+
+  const scrollIfNeeded = (): void => {
+    while (cursorRow >= rows) {
+      lines.shift();
+      lines.push(blankLine(cols));
+      cursorRow -= 1;
+    }
+  };
+
+  const clearAll = (): void => {
+    lines = Array.from({ length: rows }, () => blankLine(cols));
+    cursorRow = 0;
+    cursorCol = 0;
+  };
+
+  const clearLineRange = (row: number, startCol: number, endCol: number): void => {
+    const line = lines[row];
+    if (!line) return;
+    let start = Math.max(0, startCol);
+    let end = Math.min(cols - 1, endCol);
+    if (start > end) return;
+    // An empty cell continues the wide character immediately to its left.
+    if (line[start] === '') start -= 1;
+    if (line[end + 1] === '') end += 1;
+    for (let col = start; col <= end; col += 1) {
+      line[col] = ' ';
+    }
+  };
+
+  const clearDisplayFromCursor = (): void => {
+    clearLineRange(cursorRow, cursorCol, cols - 1);
+    for (let row = cursorRow + 1; row < rows; row += 1) {
+      clearLineRange(row, 0, cols - 1);
+    }
+  };
+
+  const clearDisplayToCursor = (): void => {
+    for (let row = 0; row < cursorRow; row += 1) {
+      clearLineRange(row, 0, cols - 1);
+    }
+    clearLineRange(cursorRow, 0, cursorCol);
+  };
+
+  const newline = (): void => {
+    cursorRow += 1;
+    scrollIfNeeded();
+  };
+
+  const writePrintable = (char: string, widths: Map<string, number>): void => {
+    let width = 1;
+    if (char.charCodeAt(0) >= 0x7f) {
+      width = widths.get(char) ?? stringWidth(char);
+      widths.set(char, width);
+    }
+    if (width === 0 || (width === 2 && /\p{Emoji_Modifier}/u.test(char))) {
+      const line = lines[cursorRow]!;
+      let baseCol = cursorCol - 1;
+      if (line[baseCol] === '') baseCol -= 1;
+      const base = line[baseCol] ?? '';
+      if (baseCol >= 0 && (width === 0 || /^\p{Emoji_Modifier_Base}\p{Mark}*$/u.test(base))) {
+        const glyph = base + char;
+        // Presentation marks can widen an already printed glyph. Keep it on
+        // its row and clip occupancy to the viewport rather than reflowing.
+        const glyphWidth = Math.min(stringWidth(glyph), cols - baseCol);
+        clearLineRange(cursorRow, baseCol, baseCol + glyphWidth - 1);
+        line[baseCol] = glyph;
+        if (glyphWidth === 2) line[baseCol + 1] = '';
+        cursorCol = baseCol + glyphWidth;
+        return;
+      }
+      if (width === 0) return;
+    }
+    if (cursorCol + width > cols) {
+      cursorCol = 0;
+      newline();
+    }
+    clearLineRange(cursorRow, cursorCol, cursorCol + width - 1);
+    lines[cursorRow]![cursorCol] = char;
+    if (width === 2) lines[cursorRow]![cursorCol + 1] = '';
+    cursorCol += width;
+  };
+
+  const handleCsi = (buffer: string): void => {
+    const parsed = parseCsiParams(buffer);
+    if (!parsed) return;
+    const first = parsePositiveInt(parsed.params[0], 1);
+    switch (parsed.final) {
+      case 'A':
+        cursorRow = clamp(cursorRow - first, 0, rows - 1);
+        break;
+      case 'B':
+        cursorRow = clamp(cursorRow + first, 0, rows - 1);
+        break;
+      case 'C':
+        cursorCol = clamp(cursorCol + first, 0, cols - 1);
+        break;
+      case 'D':
+        cursorCol = clamp(cursorCol - first, 0, cols - 1);
+        break;
+      case 'G':
+        cursorCol = clamp(first - 1, 0, cols - 1);
+        break;
+      case 'H':
+      case 'f': {
+        const row = parsePositiveInt(parsed.params[0], 1);
+        const col = parsePositiveInt(parsed.params[1], 1);
+        cursorRow = clamp(row - 1, 0, rows - 1);
+        cursorCol = clamp(col - 1, 0, cols - 1);
+        break;
+      }
+      case 'J': {
+        const mode = Number.parseInt(parsed.params[0] ?? '0', 10);
+        if (mode === 2 || mode === 3) {
+          clearAll();
+        } else if (mode === 1) {
+          clearDisplayToCursor();
+        } else {
+          clearDisplayFromCursor();
+        }
+        break;
+      }
+      case 'K': {
+        const mode = Number.parseInt(parsed.params[0] ?? '0', 10);
+        if (mode === 2) clearLineRange(cursorRow, 0, cols - 1);
+        else if (mode === 1) clearLineRange(cursorRow, 0, cursorCol);
+        else clearLineRange(cursorRow, cursorCol, cols - 1);
+        break;
+      }
+      case 'r':
+        // DECSTBM: Claude only resets the scroll region; the reset homes the cursor.
+        if (!parsed.privateMarker) {
+          cursorRow = 0;
+          cursorCol = 0;
+        }
+        break;
+      case 'h':
+      case 'l':
+        if (parsed.privateMarker.includes('?') && parsed.params.some((param) => param === '1049' || param === '1047')) {
+          setAlternateScreen(parsed.final === 'h');
+        }
+        break;
+    }
+  };
+
+  const handleNormalChar = (char: string, widths: Map<string, number>): void => {
+    if (char === '\u001b') {
+      state = { kind: 'escape' };
+      return;
+    }
+    if (char === '\r') {
+      cursorCol = 0;
+      return;
+    }
+    if (char === '\n') {
+      newline();
+      return;
+    }
+    if (char === '\b') {
+      cursorCol = clamp(cursorCol - 1, 0, cols - 1);
+      return;
+    }
+    if (char === '\t') {
+      cursorCol = clamp(cursorCol + (8 - (cursorCol % 8)), 0, cols - 1);
+      return;
+    }
+    const code = char.charCodeAt(0);
+    if (code >= 0x20 && code !== 0x7f) {
+      writePrintable(char, widths);
+    }
+  };
+
+  return {
+    write(data: string): void {
+      // Terminal redraws repeat border glyphs; measure each distinct character
+      // once per chunk without retaining an ever-growing session cache.
+      const widths = new Map<string, number>();
+      for (const char of String(data ?? '')) {
+        if (state.kind === 'normal') {
+          handleNormalChar(char, widths);
+          continue;
+        }
+        if (state.kind === 'escape') {
+          if (char === '[') {
+            state = { kind: 'csi', buffer: '' };
+          } else if (char === ']') {
+            state = { kind: 'osc', buffer: '', sawEscape: false };
+          } else if (char === 'c') {
+            mainScreen = null;
+            savedCursor = null;
+            clearAll();
+            state = { kind: 'normal' };
+          } else if (char >= ' ' && char <= '/') {
+            // Intermediate bytes (charset designations such as ESC ( B) run to a final byte.
+            state = { kind: 'escapeIntermediate' };
+          } else {
+            if (char === '7') saveCursor();
+            else if (char === '8') restoreCursor();
+            state = { kind: 'normal' };
+          }
+          continue;
+        }
+        if (state.kind === 'escapeIntermediate') {
+          if (char === '\u001b') state = { kind: 'escape' };
+          else if (char < ' ' || char > '/') state = { kind: 'normal' };
+          continue;
+        }
+        if (state.kind === 'osc') {
+          if (char === '\u0007' || (state.sawEscape && char === '\\')) {
+            state = { kind: 'normal' };
+            continue;
+          }
+          state = { kind: 'osc', buffer: '', sawEscape: char === '\u001b' };
+          continue;
+        }
+        const nextBuffer = `${state.buffer}${char}`;
+        if (/[@-~]/.test(char)) {
+          handleCsi(nextBuffer);
+          state = { kind: 'normal' };
+        } else {
+          state = { kind: 'csi', buffer: nextBuffer };
+        }
+      }
+    },
+    capture() {
+      const rendered = lines.map((line) => line.join('').replace(/\s+$/u, ''));
+      while (rendered.length > 0 && rendered[rendered.length - 1] === '') {
+        rendered.pop();
+      }
+      return {
+        text: rendered.join('\n'),
+        cursor: { x: cursorCol, y: cursorRow },
+      };
+    },
+    resize(nextCols: number, nextRows: number): void {
+      const safeCols = Math.max(2, Math.trunc(nextCols));
+      const safeRows = Math.max(2, Math.trunc(nextRows));
+      const resizeLines = (source: string[][]): string[][] => Array.from({ length: safeRows }, (_, row) => {
+        const existing = source[row] ?? [];
+        const line = Array.from({ length: safeCols }, (_, col) => existing[col] ?? ' ');
+        if (existing[safeCols] === '') line[safeCols - 1] = ' ';
+        return line;
+      });
+      cols = safeCols;
+      rows = safeRows;
+      lines = resizeLines(lines);
+      if (mainScreen) mainScreen = { ...mainScreen, lines: resizeLines(mainScreen.lines) };
+      cursorRow = clamp(cursorRow, 0, rows - 1);
+      cursorCol = clamp(cursorCol, 0, cols - 1);
+    },
+  };
+}

@@ -1,0 +1,189 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import YAML from 'yaml';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(here, '..', '..');
+
+function workflow(name) {
+  return YAML.parse(readFileSync(join(repoRoot, '.github', 'workflows', name), 'utf8'));
+}
+
+function step(job, name) {
+  const found = job?.steps?.find((candidate) => candidate?.name === name);
+  assert.ok(found, `missing step: ${name}`);
+  return found;
+}
+
+function assertTrustedControl(job, localStepName) {
+  const checkouts = job?.steps?.filter((candidate) => candidate?.uses === 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262') ?? [];
+  assert.equal(checkouts.length, 1, `${localStepName} job must have exactly one checkout`);
+  assert.equal(checkouts[0].with?.repository, '${{ job.workflow_repository }}');
+  assert.equal(checkouts[0].with?.ref, '${{ job.workflow_sha }}');
+  assert.equal(checkouts[0].with?.['persist-credentials'], false);
+  assert.equal(checkouts[0].with?.path, undefined, 'trusted control must own the workspace root');
+
+  const checkoutIndex = job.steps.indexOf(checkouts[0]);
+  const localStepIndex = job.steps.findIndex((candidate) => candidate?.name === localStepName);
+  assert.ok(checkoutIndex >= 0 && checkoutIndex < localStepIndex, 'trusted checkout must precede local control execution');
+}
+
+test('secret-bearing local release control is pinned to the called workflow repository and SHA', () => {
+  const promote = workflow('promote-branch.yml').jobs;
+  const deploy = workflow('deploy.yml').jobs;
+
+  assertTrustedControl(promote.release_actor_guard, 'Authorize release actor');
+  assertTrustedControl(promote.promote, 'Promote branch (pipeline)');
+  assertTrustedControl(deploy.release_actor_guard, 'Authorize release actor');
+  assertTrustedControl(deploy.deploy, 'Deploy exact hosted images');
+});
+
+test('release shell steps receive GitHub inputs and outputs only through environment variables', () => {
+  for (const name of ['promote-branch.yml', 'deploy.yml']) {
+    const parsed = workflow(name);
+    for (const [jobName, job] of Object.entries(parsed.jobs ?? {})) {
+      for (const candidate of job?.steps ?? []) {
+        if (typeof candidate?.run !== 'string') continue;
+        assert.doesNotMatch(
+          candidate.run,
+          /\$\{\{/,
+          `${name} ${jobName}/${candidate.name} must not interpolate GitHub expressions into shell source`,
+        );
+      }
+    }
+  }
+});
+
+function renderExpressions(run, replacements) {
+  let rendered = run;
+  for (const [expression, value] of Object.entries(replacements)) {
+    rendered = rendered.replaceAll(`\${{ ${expression} }}`, value);
+  }
+  return rendered;
+}
+
+function assertMaliciousInputRemainsData({ run, replacements, env }) {
+  const scratch = mkdtempSync(join(tmpdir(), 'happier-release-shell-trust-'));
+  const marker = join(scratch, 'injected');
+  const fakeNode = join(scratch, 'node');
+  writeFileSync(fakeNode, '#!/bin/sh\nexit 0\n');
+  chmodSync(fakeNode, 0o755);
+
+  try {
+    const rendered = renderExpressions(run, replacements);
+    const result = spawnSync('/bin/bash', ['-c', rendered], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        ...env,
+        PATH: `${scratch}:${process.env.PATH ?? ''}`,
+        INJECTION_MARKER: marker,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.equal(existsSync(marker), false, 'caller-controlled input executed as shell source');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function runValidation(run, env) {
+  const scratch = mkdtempSync(join(tmpdir(), 'happier-release-input-validation-'));
+  const marker = join(scratch, 'injected');
+  try {
+    const result = spawnSync('/bin/bash', ['-c', run], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        ...env,
+        GITHUB_OUTPUT: join(scratch, 'output'),
+        GITHUB_STEP_SUMMARY: join(scratch, 'summary'),
+        INJECTION_MARKER: marker,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(existsSync(marker), false, 'validation input executed as shell source');
+    return result;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+test('workflow boundaries reject malicious refs and deploy targets', () => {
+  const injection = 'safe"; printf injected > "$INJECTION_MARKER"; #';
+
+  const promoteValidation = step(workflow('promote-branch.yml').jobs.promote, 'Validate inputs').run;
+  const validPromoteResult = runValidation(promoteValidation, {
+    INPUT_SOURCE: 'dev',
+    INPUT_SOURCE_SHA: '',
+    INPUT_TARGET: 'main',
+    INPUT_MODE: 'fast_forward',
+    INPUT_DRY_RUN: 'true',
+    INPUT_ALLOW_RESET: 'false',
+    INPUT_CONFIRM: 'promote main from dev',
+  });
+  assert.equal(validPromoteResult.status, 0, validPromoteResult.stderr);
+  const promoteResult = runValidation(promoteValidation, {
+    INPUT_SOURCE: injection,
+    INPUT_SOURCE_SHA: '',
+    INPUT_TARGET: 'main',
+    INPUT_MODE: 'fast_forward',
+    INPUT_DRY_RUN: 'true',
+    INPUT_ALLOW_RESET: 'false',
+    INPUT_CONFIRM: `promote main from ${injection}`,
+  });
+  assert.notEqual(promoteResult.status, 0, 'malicious source ref must be rejected');
+
+  const deployValidation = step(workflow('deploy.yml').jobs.deploy, 'Resolve target (env + component)').run;
+  const validDeployResult = runValidation(deployValidation, {
+    EVENT_NAME: 'workflow_call',
+    INPUT_ENV: 'production',
+    INPUT_COMPONENT: 'ui',
+    INPUT_CONFIRM: 'deploy production ui',
+    GITHUB_REF_NAME: 'main',
+  });
+  assert.equal(validDeployResult.status, 0, validDeployResult.stderr);
+  const deployResult = runValidation(deployValidation, {
+    EVENT_NAME: 'workflow_call',
+    INPUT_ENV: 'production',
+    INPUT_COMPONENT: injection,
+    INPUT_CONFIRM: `deploy production ${injection}`,
+    GITHUB_REF_NAME: 'main',
+  });
+  assert.notEqual(deployResult.status, 0, 'malicious deploy component must be rejected');
+});
+
+test('malicious branch inputs remain opaque publisher arguments', () => {
+  const injection = 'safe"; printf injected > "$INJECTION_MARKER"; #';
+  const promoteRun = step(workflow('promote-branch.yml').jobs.promote, 'Promote branch (pipeline)').run;
+  assertMaliciousInputRemainsData({
+    run: promoteRun,
+    replacements: {
+      'inputs.source': injection,
+      'inputs.target': 'main',
+      'inputs.mode': 'fast_forward',
+      'inputs.allow_reset': 'false',
+      'inputs.confirm': 'promote main from safe',
+      "inputs.dry_run && '--dry-run' || ''": '--dry-run',
+    },
+    env: {
+      INPUT_SOURCE: injection,
+      INPUT_SOURCE_SHA: '',
+      INPUT_TARGET: 'main',
+      INPUT_MODE: 'fast_forward',
+      INPUT_ALLOW_RESET: 'false',
+      INPUT_PRESERVE_TARGET_DESCENDANT: 'false',
+      INPUT_CONFIRM: 'promote main from safe',
+      INPUT_DRY_RUN: 'true',
+      GITHUB_STEP_SUMMARY: join(tmpdir(), 'unused-release-summary'),
+    },
+  });
+
+
+});

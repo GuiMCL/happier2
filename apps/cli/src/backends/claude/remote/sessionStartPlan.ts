@@ -1,0 +1,87 @@
+import {
+  CLAUDE_CONTINUE_FLAGS,
+  CLAUDE_RESUME_FLAGS,
+  findClaudeSessionOption,
+} from '@/backends/claude/utils/claudeResumeArgs';
+
+import {
+  claudeCheckSession,
+  ClaudeResumeSessionUnavailableError,
+  hasClaudeMaterializedSessionTranscript,
+} from '@/backends/claude/utils/claudeCheckSession';
+import { claudeFindLastSession } from '@/backends/claude/utils/claudeFindLastSession';
+import { markAgentNativeSessionMissing } from '@/session/agentTransition/agentNativeSessionMissing';
+
+export type ClaudeRemoteSessionStartPlan = {
+  startFrom: string | null;
+  shouldContinue: boolean;
+};
+
+type ResolveClaudeRemoteSessionStartPlanDeps = {
+  checkSession: (
+    sessionId: string,
+    path: string,
+    transcriptPath: string | null,
+    configDir: string | null,
+  ) => boolean;
+  findLastSession: (path: string, configDir: string | null) => string | null;
+  hasMaterializedSessionTranscript: (sessionId: string, path: string, transcriptPath: string | null, configDir: string | null) => boolean;
+  logDebug: (message: string) => void;
+  logPrefix: string;
+};
+
+export function resolveClaudeRemoteSessionStartPlan(
+  opts: {
+    sessionId: string | null;
+    transcriptPath: string | null;
+    path: string;
+    claudeConfigDir: string | null;
+    claudeArgs?: string[];
+  },
+  deps?: Partial<ResolveClaudeRemoteSessionStartPlanDeps>,
+): ClaudeRemoteSessionStartPlan {
+  const effectiveDeps: ResolveClaudeRemoteSessionStartPlanDeps = {
+    checkSession: deps?.checkSession ?? claudeCheckSession,
+    findLastSession: deps?.findLastSession ?? claudeFindLastSession,
+    hasMaterializedSessionTranscript: deps?.hasMaterializedSessionTranscript ?? hasClaudeMaterializedSessionTranscript,
+    logDebug: deps?.logDebug ?? (() => undefined),
+    logPrefix: deps?.logPrefix ?? 'claudeRemote',
+  };
+
+  let startFrom = opts.sessionId;
+  let shouldContinue = false;
+
+  if (opts.sessionId) {
+    const transcriptMaterialized = effectiveDeps.hasMaterializedSessionTranscript(
+      opts.sessionId, opts.path, opts.transcriptPath, opts.claudeConfigDir,
+    );
+    if (!transcriptMaterialized) {
+      // No transcript (or an empty one) is Claude's own proof the conversation is gone; an
+      // inspection failure throws above without this fact.
+      throw markAgentNativeSessionMissing(new ClaudeResumeSessionUnavailableError(opts.sessionId));
+    } else if (!effectiveDeps.checkSession(
+      opts.sessionId,
+      opts.path,
+      opts.transcriptPath,
+      opts.claudeConfigDir,
+    )) {
+      effectiveDeps.logDebug(
+        `[${effectiveDeps.logPrefix}] Session ${opts.sessionId} did not pass transcript validation yet; attempting resume anyway`,
+      );
+    }
+  }
+
+  if (!startFrom && opts.claudeArgs) {
+    const resume = findClaudeSessionOption(opts.claudeArgs, CLAUDE_RESUME_FLAGS);
+    if (resume) {
+      startFrom = resume.value ?? effectiveDeps.findLastSession(opts.path, opts.claudeConfigDir);
+      effectiveDeps.logDebug(
+        `[${effectiveDeps.logPrefix}] Resolve ${resume.name}: ${startFrom ?? 'no valid last session found'}`,
+      );
+    } else {
+      shouldContinue = findClaudeSessionOption(opts.claudeArgs, CLAUDE_CONTINUE_FLAGS) !== null;
+    }
+  }
+
+  return { startFrom, shouldContinue };
+}

@@ -1,0 +1,43 @@
+name: Install Yarn Dependencies
+description: Restore dependency downloads and install the frozen workspace
+
+inputs:
+  args:
+    description: Arguments forwarded to yarn install before standard CI resilience flags
+    required: false
+    default: --frozen-lockfile --ignore-engines
+
+runs:
+  using: composite
+  steps:
+    - name: Locate Yarn downloads
+      id: downloads
+      shell: bash
+      run: echo "path=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+    - name: Restore dependency downloads
+      id: dependencies
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.downloads.outputs.path }}
+        # Downloaded packages contain no runner-built native addons or workspace outputs.
+        # Version-only workspace manifest changes do not change these downloads.
+        key: yarn-downloads-v2-${{ runner.os }}-${{ hashFiles('yarn.lock', '.yarnrc*') }}
+    - name: Install dependencies with retry
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash scripts/ci/yarn-install-with-retry.sh ${{ inputs.args }} --network-timeout 600000 --prefer-offline --non-interactive
+    - name: Drop duplicate package tarballs
+      # Yarn installs from the extracted copy; the original tarballs only double the saved cache.
+      if: ${{ steps.dependencies.outputs.cache-hit != 'true' && github.event_name != 'pull_request' && env.HAPPIER_INSTALL_SCOPE == '' }}
+      shell: bash
+      env:
+        YARN_DOWNLOADS: ${{ steps.downloads.outputs.path }}
+      run: find "$YARN_DOWNLOADS" -type f -name .yarn-tarball.tgz -delete
+    - name: Save dependency downloads
+      # Scoped tooling installs consume the shared downloads without creating more entries.
+      if: ${{ steps.dependencies.outputs.cache-hit != 'true' && github.event_name != 'pull_request' && env.HAPPIER_INSTALL_SCOPE == '' }}
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.downloads.outputs.path }}
+        key: ${{ steps.dependencies.outputs.cache-primary-key }}

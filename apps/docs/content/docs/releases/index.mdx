@@ -1,0 +1,54 @@
+---
+title: Release channels
+description: Choose stable or dev, and move away from the retired preview channel.
+---
+
+Happier receives updates on stable and dev. The preview channel no longer receives updates. Switch to Stable (recommended) or Dev to keep getting updates.
+
+| Channel | Command | What it is |
+| --- | --- | --- |
+| **stable** | `happier` | The production release, recommended for most people. |
+| **dev** | `hdev` | The integration lane, with earlier changes and a higher chance of instability. |
+| **preview (retired)** | `hprev` | Existing installations remain, but the channel receives no new releases. |
+
+## How a change reaches you
+
+Changes move from development to stable:
+
+```text
+dev → main
+```
+
+The 0.3 development branch is `v0.3`; `main` is stable. A correction available on dev is not necessarily available on stable yet.
+
+The release-control follow-up supports deliberately scoped bug-fix releases.
+A UI web/compatible OTA fix can leave CLI, server, desktop and store versions
+unchanged; CLI-only and server-only releases likewise retain excluded products.
+Shared dependencies and compatibility changes can require a wider scope. OTA
+updates apply only to matching installed runtimes: native dependency or
+configuration changes still require a new native app. These workflow changes
+must be integrated before the narrower publication behavior is available.
+
+## Switching from preview
+
+Install [stable or dev](/apps/cli#install), then use `happier` or `hdev`. The installers keep each channel's payload separate. For desktop or mobile, install the chosen app from [Get the apps](/getting-started/get-the-apps); a preview app is a separate installation. For hosted web, open the chosen channel's web app.
+
+In the upcoming 0.2 retirement update, an installer-managed preview CLI can switch with:
+
+```bash
+# Stable (recommended)
+hprev self update --channel=stable
+
+# Or dev
+hprev self update --dev
+```
+
+These CLI changes must reach your preview installation before you can rely on its retirement notice and service-repair follow-up. Install the chosen channel directly if your older CLI does not offer them. Do not select npm `@next` for updates: it is frozen at the final preview version. The managed [dev installer](/apps/cli#install) is the current dev path.
+
+`happier status` reports the channel of the CLI you invoked. See [Updates](/releases/updates) for self-hosted runtimes and Docker.
+
+## Related
+
+- [CLI](/apps/cli) — install commands and lane management.
+- [Check your setup](/getting-started/check-your-setup) — `happier status`.
+- [Updates](/releases/updates) — how updating works across apps, CLIs and images.

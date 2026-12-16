@@ -1,0 +1,232 @@
+import { describe, expect, it } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { AcpBackend } from '../AcpBackend';
+import { writeAcpTestAgentScript } from '../testkit/subprocessHarness';
+import type { AgentMessage } from '../../core/AgentMessage';
+import { withTempDir } from '@/testkit/fs/tempDir';
+
+function writeFakeAcpAgentScript(params: {
+  dir: string;
+  sessionId?: string;
+  modeIds?: readonly string[];
+  currentModeId?: string;
+  recordedRequestsPath?: string;
+  rejectMode?: boolean;
+}): string {
+  const sessionId = params.sessionId ?? ' test-session ';
+  const modeIds = params.modeIds ?? ['ask', 'code'];
+  const src = `
+    import { appendFileSync } from 'node:fs';
+    const recordedRequestsPath = ${JSON.stringify(params.recordedRequestsPath)};
+    const modes = ${JSON.stringify(modeIds)};
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    function send(obj) {
+      process.stdout.write(JSON.stringify(obj) + '\\n');
+    }
+
+    function ok(id, result) {
+      send({ jsonrpc: '2.0', id, result });
+    }
+
+    process.stdin.on('data', (chunk) => {
+      buf += decoder.decode(chunk, { stream: true });
+      const lines = buf.split('\\n');
+      buf = lines.pop() || '';
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let req;
+        try { req = JSON.parse(trimmed); } catch { continue; }
+        if (!req || typeof req !== 'object') continue;
+        const id = req.id;
+        const method = req.method;
+        const params = req.params;
+        if (id === undefined || id === null || typeof method !== 'string') continue;
+
+        if (recordedRequestsPath) appendFileSync(recordedRequestsPath, JSON.stringify({ method, params }) + '\\n');
+        if (method === 'initialize') {
+          ok(id, { protocolVersion: 1, authMethods: [], agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } } });
+          continue;
+        }
+
+        if (method === 'session/new' || method === 'session/load' || method === 'session/fork') {
+          ok(id, {
+            sessionId: ${JSON.stringify(sessionId)},
+            modes: {
+              currentModeId: ${JSON.stringify(params.currentModeId ?? 'ask')},
+              availableModes: modes.map(id => id === 'ask'
+                ? { id, name: 'Ask', description: 'Ask before changes' }
+                : id === 'code' ? { id, name: 'Code', description: 'Write code' } : { id, name: id }),
+            },
+          });
+          continue;
+        }
+
+        if (method === 'session/set_mode') {
+          if (${JSON.stringify(params.rejectMode === true)} || !params || params.sessionId !== ${JSON.stringify(sessionId)} || !modes.includes(params.modeId) || 'currentModeId' in params) {
+            send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'directionally invalid mode params' } });
+          } else {
+            ok(id, {});
+          }
+          continue;
+        }
+
+        ok(id, method === 'session/prompt' ? { stopReason: 'end_turn' } : {});
+      }
+    });
+  `;
+
+  return writeAcpTestAgentScript({
+    dir: params.dir,
+    fileName: 'fake-acp-agent.mjs',
+    source: src,
+  });
+}
+
+describe('AcpBackend session modes', () => {
+  it('captures modes from newSession and can set the current mode', async () => {
+    await withTempDir('happier-acp-modes-', async (dir) => {
+      const scriptPath = writeFakeAcpAgentScript({ dir });
+
+      let backend: AcpBackend | undefined;
+      try {
+        backend = new AcpBackend({
+          agentName: 'test',
+          cwd: dir,
+          command: process.execPath,
+          args: [scriptPath],
+        });
+
+        const events: AgentMessage[] = [];
+        backend.onMessage((msg) => {
+          if (msg.type === 'event') events.push(msg);
+        });
+
+        const started = await backend.startSession();
+        expect(started.sessionId).toBe(' test-session ');
+
+        const modes = backend.getSessionModeState();
+        expect(modes).toEqual({
+          currentModeId: 'ask',
+          availableModes: [
+            { id: 'ask', name: 'Ask', description: 'Ask before changes' },
+            { id: 'code', name: 'Code', description: 'Write code' },
+          ],
+        });
+
+        expect(events.some((e) => e.type === 'event' && e.name === 'session_modes_state')).toBe(true);
+
+        await backend.setSessionMode(started.sessionId, 'code');
+        const after = backend.getSessionModeState();
+        expect(after?.currentModeId).toBe('code');
+
+        expect(events.some((e) => e.type === 'event' && e.name === 'current_mode_update')).toBe(true);
+      } finally {
+        await backend?.dispose().catch(() => {});
+      }
+    });
+  });
+
+  it('rejects setSessionMode when sessionId does not match the active ACP session', async () => {
+    await withTempDir('happier-acp-modes-', async (dir) => {
+      const scriptPath = writeFakeAcpAgentScript({ dir });
+
+      let backend: AcpBackend | undefined;
+      try {
+        backend = new AcpBackend({
+          agentName: 'test',
+          cwd: dir,
+          command: process.execPath,
+          args: [scriptPath],
+        });
+
+        const started = await backend.startSession();
+        expect(started.sessionId).toBe(' test-session ');
+
+        await expect(backend.setSessionMode('not-the-session', 'code')).rejects.toThrow(
+          /Session ID does not match the active ACP session/,
+        );
+      } finally {
+        await backend?.dispose().catch(() => {});
+      }
+    });
+  });
+
+  it('rejects a blank session id returned by the ACP agent', async () => {
+    await withTempDir('happier-acp-modes-', async (dir) => {
+      const backend = new AcpBackend({
+        agentName: 'test',
+        cwd: dir,
+        command: process.execPath,
+        args: [writeFakeAcpAgentScript({ dir, sessionId: '   ' })],
+      });
+
+      try {
+        await expect(backend.startSession()).rejects.toThrow(/session id/i);
+      } finally {
+        await backend.dispose().catch(() => {});
+      }
+    });
+  });
+});
+
+describe('AcpBackend required initial mode', () => {
+  it.each(['new', 'load', 'fork'] as const)('applies the required mode before %s becomes ready and keeps direct controls disabled', async (operation) => {
+    await withTempDir('happier-acp-initial-mode-', async (dir) => {
+      const recordedRequestsPath = join(dir, 'requests.jsonl');
+      const backend = new AcpBackend({
+        agentName: 'test', cwd: dir, command: process.execPath,
+        args: [writeFakeAcpAgentScript({ dir, modeIds: ['default', 'plan', 'auto', 'yolo'], currentModeId: 'default', recordedRequestsPath })],
+        initialSessionModeId: 'default',
+        sessionModesEnabled: false,
+      });
+      const readRequests = async () => (await readFile(recordedRequestsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+      try {
+        const result = operation === 'new' ? await backend.startSession('initial fixture prompt')
+          : operation === 'load' ? await backend.loadSession(' test-session ')
+          : await backend.forkSession({ sessionId: 'original-session' });
+        const requests = await readRequests();
+        const initialized = requests.findIndex(request => request.method === 'session/set_mode');
+        expect(initialized).toBeGreaterThan(-1);
+        expect(requests[initialized].params).toEqual({ sessionId: result.sessionId, modeId: 'default' });
+        if (operation === 'new') {
+          await backend.waitForResponseComplete();
+          expect((await readRequests()).findIndex(request => request.method === 'session/prompt')).toBeGreaterThan(initialized);
+        }
+        expect(backend.getSessionModeState()).toBeNull();
+        await expect(backend.setSessionMode(result.sessionId, 'yolo')).rejects.toThrow(/disabled/);
+        await expect(backend.setSessionConfigOption(result.sessionId, 'mode', 'yolo')).rejects.toThrow(/disabled/);
+        expect((await readRequests()).filter(request => request.method === 'session/set_mode')).toHaveLength(1);
+        expect((await readRequests()).some(request => request.method === 'session/set_config_option')).toBe(false);
+      } finally {
+        await backend.dispose();
+      }
+    });
+  });
+
+  it.each([
+    { modeIds: ['ask', 'code'], rejectMode: false, error: /advertised/ },
+    { modeIds: ['default'], rejectMode: true, error: /invalid mode/ },
+  ])('refuses opening before prompt delivery if the required mode is unavailable or refused ($rejectMode)', async ({ modeIds, rejectMode, error }) => {
+    await withTempDir('happier-acp-initial-mode-refused-', async (dir) => {
+      const recordedRequestsPath = join(dir, 'requests.jsonl');
+      const backend = new AcpBackend({
+        agentName: 'test', cwd: dir, command: process.execPath,
+        args: [writeFakeAcpAgentScript({ dir, modeIds, rejectMode, recordedRequestsPath })],
+        initialSessionModeId: 'default', sessionModesEnabled: false,
+      });
+      try {
+        await expect(backend.startSession('must not dispatch')).rejects.toThrow(error);
+        const requests = (await readFile(recordedRequestsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+        expect(requests.some(request => request.method === 'session/prompt')).toBe(false);
+      } finally {
+        await backend.dispose();
+      }
+    });
+  });
+});

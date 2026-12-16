@@ -1,0 +1,24 @@
+{
+  "title": "Self-hosting",
+  "pages": [
+    "index",
+    "quickstart",
+    "docker",
+    "env",
+    "rate-limits",
+    "auth",
+    "auth-github",
+    "auth-oidc",
+    "auth-mtls",
+    "auth-custom-providers",
+    "encryption",
+    "retention",
+    "plans-and-limits",
+    "self-host-runtime",
+    "repo-local",
+    "proxmox",
+    "how-it-works",
+    "protocol"
+  ],
+  "root": true
+}
