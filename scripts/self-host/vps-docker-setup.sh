@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DOMAIN="vscode.revizeautocenter.shop"
+DOMAIN="myhappie.duckdns.org"
 PORT="5999"
 INSTALL_DIR="/opt/happier-vps"
 RELAY_IMAGE="happierdev/relay-server:latest"
