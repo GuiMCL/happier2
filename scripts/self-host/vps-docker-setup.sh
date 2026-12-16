@@ -10,6 +10,7 @@ CADDY_IMAGE="caddy:2-alpine"
 
 SKIP_CADDY="${HAPPIER_SKIP_CADDY:-auto}"
 RELAY_BIND="${HAPPIER_RELAY_BIND:-}"
+PROVIDER_CLIS="${HAPPIER_PROVIDER_CLIS:-agy}"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "Execute como root: sudo bash $0" >&2
@@ -154,7 +155,7 @@ services:
     tty: true
     command: ["tail", "-f", "/dev/null"]
     environment:
-      HAPPIER_PROVIDER_CLIS: agy
+      HAPPIER_PROVIDER_CLIS: ${PROVIDER_CLIS}
     volumes:
       - devbox-home:/home/happier/.happier
       - devbox-local:/home/happier/.local
@@ -209,7 +210,7 @@ services:
     tty: true
     command: ["tail", "-f", "/dev/null"]
     environment:
-      HAPPIER_PROVIDER_CLIS: agy
+      HAPPIER_PROVIDER_CLIS: ${PROVIDER_CLIS}
     volumes:
       - devbox-home:/home/happier/.happier
       - devbox-local:/home/happier/.local
@@ -261,36 +262,53 @@ if [[ "$USE_CADDY" -eq 1 ]]; then
     exit 1
   fi
 else
-  echo
-  echo "HTTPS NÃO foi configurado automaticamente (porta 443 já estava em uso)."
-  echo "Crie um vhost no nginx existente para ${DOMAIN} encaminhando para http://127.0.0.1:${PORT}."
-  echo "Exemplo (/etc/nginx/sites-available/happier.conf):"
-  cat <<'NGINX'
+  cat > nginx-happier.conf <<EOF
 server {
-    server_name DOMAIN_PLACEHOLDER;
+    server_name ${DOMAIN};
     location / {
-        proxy_pass http://127.0.0.1:PORT_PLACEHOLDER;
+        proxy_pass http://127.0.0.1:${PORT};
         proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 86400s;
         proxy_send_timeout 86400s;
     }
     listen 80;
 }
-NGINX
-  echo "(substitua DOMAIN_PLACEHOLDER por ${DOMAIN} e PORT_PLACEHOLDER por ${PORT})"
-  echo "Depois: sudo ln -s /etc/nginx/sites-available/happier.conf /etc/nginx/sites-enabled/  # se aplicável"
-  echo "        sudo nginx -t && sudo systemctl reload nginx"
-  echo "        sudo certbot --nginx -d ${DOMAIN}"
+EOF
+  echo
+  echo "HTTPS NÃO foi configurado automaticamente (porta 443 já estava em uso)."
+  echo "Config nginx pronta em ${INSTALL_DIR}/nginx-happier.conf (proxy -> http://127.0.0.1:${PORT})."
+  echo "Para ativar:"
+  echo "  sudo cp ${INSTALL_DIR}/nginx-happier.conf /etc/nginx/sites-available/happier.conf"
+  echo "  sudo ln -s /etc/nginx/sites-available/happier.conf /etc/nginx/sites-enabled/  # se aplicável"
+  echo "  sudo nginx -t && sudo systemctl reload nginx"
+  echo "  sudo certbot --nginx -d ${DOMAIN}"
 fi
 
-if ! docker compose exec -T devbox agy --version >/dev/null 2>&1; then
-  echo "Antigravity CLI não foi instalado no devbox. Veja: docker compose logs devbox" >&2
-  exit 1
+if [[ -n "$PROVIDER_CLIS" ]]; then
+  echo "Aguardando instalação dos provider CLIs no devbox (${PROVIDER_CLIS})..."
+  provider_ok=0
+  for _ in $(seq 1 60); do
+    if docker compose exec -T devbox sh -lc 'command -v agy >/dev/null 2>&1 || command -v antigravity >/dev/null 2>&1' >/dev/null 2>&1; then
+      provider_ok=1
+      break
+    fi
+    # if the container exited (entrypoint failed), don't keep waiting forever
+    status="$(docker inspect -f '{{.State.Status}}' happier-devbox 2>/dev/null || true)"
+    if [[ "$status" == "exited" || "$status" == "dead" ]]; then
+      break
+    fi
+    sleep 2
+  done
+  if [[ "$provider_ok" -ne 1 ]]; then
+    echo "Aviso: provider CLI (${PROVIDER_CLIS}) não confirmado no devbox. O relay está OK." >&2
+    echo "Veja logs: docker compose -f ${INSTALL_DIR}/docker-compose.yml logs --tail=200 devbox" >&2
+    echo "Tente manualmente: docker compose -f ${INSTALL_DIR}/docker-compose.yml exec -it devbox happier install provider ${PROVIDER_CLIS}" >&2
+  fi
 fi
 
 echo "Pronto."
